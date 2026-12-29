@@ -828,10 +828,11 @@ upload_nv12(struct pipe_context *pipe, Resource *r, const uint8_t *bytes,
 
 static bool
 copy_nv12(struct pipe_context *pipe, Resource *dst, unsigned x, unsigned y,
-          Resource *src, const struct pipe_box &box)
+          Resource *src, const struct pipe_box &box, unsigned layer = 0)
 {
    if (!dst->nv12_uv || !src->nv12_uv || box.x < 0 || box.y < 0 ||
-       box.z || box.depth != 1 || box.width <= 0 || box.height <= 0 ||
+       (unsigned)box.z >= src->resource->array_size || layer >= dst->resource->array_size ||
+       box.depth != 1 || box.width <= 0 || box.height <= 0 ||
        ((x | y | box.x | box.y | box.width | box.height) & 1) ||
        (unsigned)box.x + box.width > src->resource->width0 ||
        (unsigned)box.y + box.height > src->resource->height0 ||
@@ -841,8 +842,9 @@ copy_nv12(struct pipe_context *pipe, Resource *dst, unsigned x, unsigned y,
       return false;
    struct pipe_box uv;
    u_box_2d(box.x / 2, box.y / 2, box.width / 2, box.height / 2, &uv);
-   pipe->resource_copy_region(pipe, dst->resource, 0, x, y, 0, src->resource, 0, &box);
-   pipe->resource_copy_region(pipe, dst->nv12_uv, 0, x / 2, y / 2, 0, src->nv12_uv, 0, &uv);
+   uv.z = box.z;
+   pipe->resource_copy_region(pipe, dst->resource, 0, x, y, layer, src->resource, 0, &box);
+   pipe->resource_copy_region(pipe, dst->nv12_uv, 0, x / 2, y / 2, layer, src->nv12_uv, 0, &uv);
    return true;
 }
 
@@ -936,13 +938,20 @@ CreateResource(D3D10DDI_HDEVICE hDevice,                                // IN
       return;
    }
 
+   const bool video_array = nv12 && (pCreateResource->BindFlags & D3D11_DDI_BIND_DECODER) &&
+      yttrium_gdi_debug_get_bool_option("D3D10UMD_YTTRIUM_AVC", false);
    // Restrict this path to single-plane views of local, non-array textures.
    if (nv12 &&
        (pCreateResource->ResourceDimension != D3D10DDIRESOURCE_TEXTURE2D ||
-        has_primary_desc || pCreateResource->ArraySize != 1 ||
+        has_primary_desc || pCreateResource->ArraySize < 1 ||
+        pCreateResource->ArraySize > (video_array ? 32u : 1u) ||
+        (video_array && (pCreateResource->pInitialDataUP || pCreateResource->MapFlags ||
+                         pCreateResource->pMipInfoList == NULL ||
+                         pCreateResource->pMipInfoList[0].TexelWidth > 1920 ||
+                         pCreateResource->pMipInfoList[0].TexelHeight > 1088)) ||
         pCreateResource->MipLevels != 1 || pCreateResource->SampleDesc.Count != 1 ||
         pCreateResource->MiscFlags ||
-        (pCreateResource->BindFlags & ~D3D10_DDI_BIND_SHADER_RESOURCE) ||
+        (pCreateResource->BindFlags & ~(D3D10_DDI_BIND_SHADER_RESOURCE | (video_array ? D3D11_DDI_BIND_DECODER : 0))) ||
         !pCreateResource->pMipInfoList ||
         !pCreateResource->pMipInfoList[0].TexelWidth ||
         !pCreateResource->pMipInfoList[0].TexelHeight ||
@@ -1008,7 +1017,7 @@ CreateResource(D3D10DDI_HDEVICE hDevice,                                // IN
    templat.last_level = pCreateResource->MipLevels - 1;
    templat.nr_samples = pCreateResource->SampleDesc.Count;
    templat.nr_storage_samples = pCreateResource->SampleDesc.Count;
-   templat.bind       = translate_resource_flags(pCreateResource->BindFlags);
+   templat.bind       = video_array ? PIPE_BIND_SAMPLER_VIEW : translate_resource_flags(pCreateResource->BindFlags);
 #if SUPPORT_D3D11
    if (pCreateResource->MiscFlags & D3D11_DDI_RESOURCE_MISC_DRAWINDIRECT_ARGS)
       templat.bind |= PIPE_BIND_COMMAND_ARGS_BUFFER;
@@ -1785,8 +1794,17 @@ ResourceCopy(D3D10DDI_HDEVICE hDevice,          // IN
       u_box_2d(0, 0, src_resource->width0, src_resource->height0, &box);
       if (src_resource->width0 != dst_resource->width0 ||
           src_resource->height0 != dst_resource->height0 ||
-          !copy_nv12(pipe, pDstResource, 0, 0, pSrcResource, box))
+          src_resource->array_size != dst_resource->array_size) {
          SetError(hDevice, E_INVALIDARG);
+         return;
+      }
+      for (unsigned i=0; i<src_resource->array_size; ++i) {
+         box.z = i;
+         if (!copy_nv12(pipe, pDstResource, 0, 0, pSrcResource, box, i)) {
+            SetError(hDevice, E_INVALIDARG);
+            return;
+         }
+      }
       return;
    }
    bool compatible;
@@ -1932,8 +1950,8 @@ ResourceCopyRegion(D3D10DDI_HDEVICE hDevice,                // IN
    }
 
    if (pSrcResource->nv12_uv || pDstResource->nv12_uv) {
-      if (DstSubResource || SrcSubResource || DstZ ||
-          !copy_nv12(pipe, pDstResource, DstX, DstY, pSrcResource, src_box))
+      if (dst_level || src_level || DstZ ||
+          !copy_nv12(pipe, pDstResource, DstX, DstY, pSrcResource, src_box, dst_layer))
          SetError(hDevice, E_INVALIDARG);
       return;
    }

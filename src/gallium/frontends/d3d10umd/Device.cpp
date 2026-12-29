@@ -56,6 +56,9 @@
 EXTERN_C struct pipe_screen *
 d3d10_create_screen(gdikmt_device *device);
 
+#if SUPPORT_D3D11_1
+#include "AvcVideo.inc"
+#endif
 static void APIENTRY DestroyDevice(D3D10DDI_HDEVICE hDevice);
 static void APIENTRY RelocateDeviceFuncs(D3D10DDI_HDEVICE hDevice,
                                 __in struct D3D10DDI_DEVICEFUNCS *pDeviceFunctions);
@@ -1307,6 +1310,16 @@ CreateDevice(D3D10DDI_HADAPTER hAdapter,                 // IN
 #endif
 #endif
 
+#if SUPPORT_D3D11_1
+   if (n6::enabled() &&
+       (pCreateData->Interface == D3D11_1_DDI_INTERFACE_VERSION ||
+        pCreateData->Interface == D3DWDDM1_3_DDI_INTERFACE_VERSION)) {
+      n6::log("create ddi=%x slot=%u",pCreateData->Interface,!!pCreateData->ppfnRetrieveSubObject);
+      if (pCreateData->ppfnRetrieveSubObject)
+         *pCreateData->ppfnRetrieveSubObject = n6::retrieve;
+   }
+#endif
+
    /*
     * Fill in DXGI DDI functions
     */
@@ -1882,6 +1895,12 @@ CheckFormatSupport(D3D10DDI_HDEVICE hDevice, // IN
    struct pipe_screen *screen = pipe->screen;
 
    *pFormatCaps = 0;
+#if SUPPORT_D3D11_1
+   if (Format == DXGI_FORMAT_NV12 && n6::enabled()) {
+      *pFormatCaps = D3D11_1DDI_FORMAT_SUPPORT_DECODER_OUTPUT | D3D10_DDI_FORMAT_SUPPORT_SHADER_SAMPLE;
+      return;
+   }
+#endif
 
    enum pipe_format format = FormatTranslate(Format, false);
    if (format == PIPE_FORMAT_NONE) {
