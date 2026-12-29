@@ -806,12 +806,18 @@ try_resource_format_fallback(struct pipe_screen *screen,
 
 /* One D3D11 subresource, two native textures. Keep chroma interleaved.
  * The staging row pitch covers the same byte width on both planes. */
+static unsigned
+plane_bytes(const struct pipe_resource *r)
+{
+   return r->format == PIPE_FORMAT_R16_UNORM ? 2u : 1u;
+}
+
 static bool
 upload_nv12(struct pipe_context *pipe, Resource *r, const uint8_t *bytes,
             unsigned pitch, const struct pipe_box &box)
 {
    if (!bytes || box.x < 0 || box.y < 0 || box.z || box.depth != 1 ||
-       box.width <= 0 || box.height <= 0 || pitch < (unsigned)box.width ||
+       box.width <= 0 || box.height <= 0 || pitch < (unsigned)box.width * plane_bytes(r->resource) ||
        ((box.x | box.y | box.width | box.height) & 1) ||
        (unsigned)box.x + box.width > r->resource->width0 ||
        (unsigned)box.y + box.height > r->resource->height0 ||
@@ -830,7 +836,8 @@ static bool
 copy_nv12(struct pipe_context *pipe, Resource *dst, unsigned x, unsigned y,
           Resource *src, const struct pipe_box &box, unsigned layer = 0)
 {
-   if (!dst->nv12_uv || !src->nv12_uv || box.x < 0 || box.y < 0 ||
+   if (!dst->nv12_uv || !src->nv12_uv || dst->resource->format != src->resource->format ||
+       box.x < 0 || box.y < 0 ||
        (unsigned)box.z >= src->resource->array_size || layer >= dst->resource->array_size ||
        box.depth != 1 || box.width <= 0 || box.height <= 0 ||
        ((x | y | box.x | box.y | box.width | box.height) & 1) ||
@@ -851,7 +858,7 @@ copy_nv12(struct pipe_context *pipe, Resource *dst, unsigned x, unsigned y,
 static bool
 read_nv12(struct pipe_context *pipe, Resource *r, uint8_t *dst, unsigned flags)
 {
-   unsigned w = r->resource->width0;
+   unsigned w = r->resource->width0 * plane_bytes(r->resource);
    struct pipe_resource *planes[] = {r->resource, r->nv12_uv};
    for (unsigned i = 0; i < 2; ++i) {
       struct pipe_resource *tex = planes[i];
@@ -925,7 +932,9 @@ CreateResource(D3D10DDI_HDEVICE hDevice,                                // IN
    struct pipe_context *pipe = CastPipeContext(hDevice);
    struct pipe_screen *screen = pipe->screen;
    const bool yttrium = is_yttrium_screen(screen);
-   const bool nv12 = pCreateResource->Format == DXGI_FORMAT_NV12 &&
+   const bool p010 = pCreateResource->Format == DXGI_FORMAT_P010 &&
+      yttrium_gdi_debug_get_bool_option("D3D10UMD_YTTRIUM_HEVC", false);
+   const bool nv12 = (pCreateResource->Format == DXGI_FORMAT_NV12 || p010) &&
       yttrium_gdi_debug_get_bool_option("D3D10UMD_YTTRIUM_NV12", false);
    const bool has_primary_desc = pCreateResource->pPrimaryDesc != NULL;
    const bool optional_shared_primary = yttrium && has_primary_desc &&
@@ -940,15 +949,15 @@ CreateResource(D3D10DDI_HDEVICE hDevice,                                // IN
 
    const bool video_array = nv12 && (pCreateResource->BindFlags & D3D11_DDI_BIND_DECODER) &&
       yttrium_gdi_debug_get_bool_option("D3D10UMD_YTTRIUM_AVC", false);
-   // Restrict this path to single-plane views of local, non-array textures.
+   // Only decoder outputs can use arrays. Both planes have the same layer count.
    if (nv12 &&
        (pCreateResource->ResourceDimension != D3D10DDIRESOURCE_TEXTURE2D ||
         has_primary_desc || pCreateResource->ArraySize < 1 ||
         pCreateResource->ArraySize > (video_array ? 32u : 1u) ||
         (video_array && (pCreateResource->pInitialDataUP || pCreateResource->MapFlags ||
                          pCreateResource->pMipInfoList == NULL ||
-                         pCreateResource->pMipInfoList[0].TexelWidth > 1920 ||
-                         pCreateResource->pMipInfoList[0].TexelHeight > 1088)) ||
+                         pCreateResource->pMipInfoList[0].TexelWidth > 3840 ||
+                         pCreateResource->pMipInfoList[0].TexelHeight > 2176)) ||
         pCreateResource->MipLevels != 1 || pCreateResource->SampleDesc.Count != 1 ||
         pCreateResource->MiscFlags ||
         (pCreateResource->BindFlags & ~(D3D10_DDI_BIND_SHADER_RESOURCE | (video_array ? D3D11_DDI_BIND_DECODER : 0))) ||
@@ -1001,7 +1010,7 @@ CreateResource(D3D10DDI_HDEVICE hDevice,                                // IN
    pResource->buffer = templat.target == PIPE_BUFFER;
 
    if (nv12) {
-      templat.format = PIPE_FORMAT_R8_UNORM;
+      templat.format = p010 ? PIPE_FORMAT_R16_UNORM : PIPE_FORMAT_R8_UNORM;
    } else if (pCreateResource->Format == DXGI_FORMAT_UNKNOWN) {
       assert(pCreateResource->ResourceDimension == D3D10DDIRESOURCE_BUFFER);
       templat.format = PIPE_FORMAT_R8_UINT;
@@ -1129,7 +1138,7 @@ CreateResource(D3D10DDI_HDEVICE hDevice,                                // IN
    }
    if (nv12) {
       struct pipe_resource uv = templat;
-      uv.format = PIPE_FORMAT_R8G8_UNORM;
+      uv.format = p010 ? PIPE_FORMAT_R16G16_UNORM : PIPE_FORMAT_R8G8_UNORM;
       uv.width0 /= 2;
       uv.height0 /= 2;
       if (!is_resource_format_supported(screen, &uv) ||
@@ -1488,7 +1497,7 @@ ResourceMap(D3D10DDI_HDEVICE hDevice,                                // IN
    struct pipe_resource *resource = pResource->resource;
 
    if (pResource->nv12_uv) {
-      unsigned w = resource->width0, h = resource->height0;
+      unsigned w = resource->width0 * plane_bytes(resource), h = resource->height0;
       if (SubResource || pResource->nv12_map ||
           (DDIMap != D3D10_DDI_MAP_READ && DDIMap != D3D10_DDI_MAP_READWRITE &&
            DDIMap != D3D10_DDI_MAP_WRITE && DDIMap != D3D10_DDI_MAP_WRITE_DISCARD)) {
@@ -1625,7 +1634,8 @@ ResourceUnmap(D3D10DDI_HDEVICE hDevice,      // IN
       if (pResource->nv12_write) {
          struct pipe_box box;
          u_box_2d(0, 0, pResource->resource->width0, pResource->resource->height0, &box);
-         upload_nv12(pipe, pResource, pResource->nv12_map, pResource->resource->width0, box);
+         upload_nv12(pipe, pResource, pResource->nv12_map,
+                     pResource->resource->width0 * plane_bytes(pResource->resource), box);
       }
       free(pResource->nv12_map);
       pResource->nv12_map = NULL;

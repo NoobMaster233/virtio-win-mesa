@@ -1896,7 +1896,8 @@ CheckFormatSupport(D3D10DDI_HDEVICE hDevice, // IN
 
    *pFormatCaps = 0;
 #if SUPPORT_D3D11_1
-   if (Format == DXGI_FORMAT_NV12 && n6::enabled()) {
+   if (n6::enabled() && (Format == DXGI_FORMAT_NV12 ||
+                         (Format == DXGI_FORMAT_P010 && n6::hevc_enabled()))) {
       *pFormatCaps = D3D11_1DDI_FORMAT_SUPPORT_DECODER_OUTPUT | D3D10_DDI_FORMAT_SUPPORT_SHADER_SAMPLE;
       return;
    }

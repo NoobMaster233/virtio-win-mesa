@@ -3689,12 +3689,19 @@ CalcPrivateShaderResourceViewSize11(
 }
 
 
-/* D3D11 chooses an NV12 plane through the format of the view. */
+/* D3D11 chooses an NV12 or P010 plane through the format of the view. */
 static struct pipe_resource *
 shader_view_plane(Resource *r, DXGI_FORMAT format)
 {
    if (!r || !r->nv12_uv)
       return r ? r->resource : NULL;
+   if (r->resource->format == PIPE_FORMAT_R16_UNORM) {
+      if (format == DXGI_FORMAT_R16_UNORM || format == DXGI_FORMAT_R16_UINT)
+         return r->resource;
+      if (format == DXGI_FORMAT_R16G16_UNORM || format == DXGI_FORMAT_R16G16_UINT)
+         return r->nv12_uv;
+      return NULL;
+   }
    switch (format) {
    case DXGI_FORMAT_R8_UNORM:
    case DXGI_FORMAT_R8_UINT:
