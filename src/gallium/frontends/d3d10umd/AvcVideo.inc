@@ -352,6 +352,8 @@ static bool receive(Session *p, UINT &result, UINT bytes, uint8_t *&mem) {
       log("ivshmem slot=%u accepted=%u", index, accept);
    }
    if (!p->slot) {
+      if (!p->frames)
+         p->mapping.release();
       if (result != bytes || !reserveStaging(p, bytes))
          return false;
       mem = p->staging;

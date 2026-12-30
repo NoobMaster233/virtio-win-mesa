@@ -5,7 +5,7 @@
 namespace pgs {
 constexpr unsigned slots = 4, stride = 32u << 20, offset = 4096;
 constexpr unsigned request = 0x80000000u, offer = 0x50475300u;
-struct Mapping {
+struct DeviceMapping {
    HANDLE file;
    uint8_t *base;
 
@@ -65,6 +65,35 @@ struct Mapping {
       }
       base = static_cast<uint8_t *>(region.ptr);
       return true;
+   }
+};
+// Some IVSHMEM driver builds reject a second mapping in the same process.
+// Keep one cached view only while this UMD has active decoder sessions.
+// Workers still allocate and lock distinct slots for these sessions.
+static SRWLOCK mappingLock = SRWLOCK_INIT;
+static DeviceMapping device = {};
+static unsigned users = 0;
+struct Mapping {
+   uint8_t *base;
+
+   bool open() {
+      AcquireSRWLockExclusive(&mappingLock);
+      if (users || device.open()) {
+         ++users;
+         base = device.base;
+      }
+      ReleaseSRWLockExclusive(&mappingLock);
+      return base != nullptr;
+   }
+
+   void release() {
+      if (!base)
+         return;
+      AcquireSRWLockExclusive(&mappingLock);
+      base = nullptr;
+      if (!--users)
+         device.release();
+      ReleaseSRWLockExclusive(&mappingLock);
    }
 };
 } // namespace pgs
