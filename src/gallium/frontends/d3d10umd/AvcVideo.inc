@@ -9,6 +9,7 @@
 #endif
 #include <stdio.h>
 #include "util/box.h"
+#include "SharedFrame.inc"
 namespace n6 {
 // The companion VA-API worker reads the packed DDI fields directly. Refuse
 // to compile against an incompatible SDK layout.
@@ -95,6 +96,8 @@ struct Session {
    UINT capacity;
    long long waitTicks, uploadTicks;
    bool submitted;
+   pgs::Mapping mapping;
+   uint8_t *slot;
 };
 static bool valid(const Desc *d) {
    return d && supports(d->Guid, d->OutputFormat) && d->SampleWidth >= 32 &&
@@ -170,6 +173,7 @@ static void APIENTRY destroy(Dev, HD h) {
       double us = 1000000.0 / freq.QuadPart / p->frames;
       log("mean_us roundtrip=%.1f upload=%.1f", p->waitTicks * us, p->uploadTicks * us);
    }
+   p->mapping.release();
    free(p->staging);
    p->staging = nullptr;
    if (p->s != INVALID_SOCKET) {
@@ -311,7 +315,53 @@ static bool start(Session *p) {
       WSACleanup();
       return false;
    }
+   if (yttrium_gdi_debug_get_bool_option("D3D10UMD_YTTRIUM_IVSHMEM", false)) {
+      bool mapped = p->mapping.open();
+      log("ivshmem mapped=%u", (unsigned)mapped);
+   }
    p->s = fd;
+   return true;
+}
+// Keep only compressed data in private staging unless TCP frames are received.
+static bool reserveStaging(Session *p, UINT required) {
+   if (required > p->capacity) {
+      auto *tmp = (uint8_t *)realloc(p->staging, required);
+      if (!tmp)
+         return false;
+      p->staging = tmp;
+      p->capacity = required;
+   }
+   return true;
+}
+// The host owns the slot until disconnect. There is only one outstanding
+// submission: the next request is sent after both texture_subdata calls.
+static bool receive(Session *p, UINT &result, UINT bytes, uint8_t *&mem) {
+   if (!io(p->s, &result, 4, false))
+      return false;
+   if (!p->frames && p->mapping.base && result >= pgs::offer && result < pgs::offer + pgs::slots) {
+      UINT index = result - pgs::offer;
+      uint8_t *slot = p->mapping.base + index * pgs::stride;
+      uint64_t cookie = 0;
+      if (!io(p->s, &cookie, sizeof cookie, false))
+         return false;
+      UINT accept = cookie && cookie == __atomic_load_n((uint64_t *)slot, __ATOMIC_ACQUIRE);
+      if (!io(p->s, &accept, 4, true) || !io(p->s, &result, 4, false))
+         return false;
+      if (accept)
+         p->slot = slot;
+      log("ivshmem slot=%u accepted=%u", index, accept);
+   }
+   if (!p->slot) {
+      if (result != bytes || !reserveStaging(p, bytes))
+         return false;
+      mem = p->staging;
+      return io(p->s, mem, bytes, false);
+   }
+   if (bytes > pgs::stride - pgs::offset || result != (pgs::request | bytes) ||
+       __atomic_load_n((UINT *)(p->slot + 8), __ATOMIC_ACQUIRE) != p->frames + 1)
+      return false;
+   result = bytes;
+   mem = p->slot + pgs::offset;
    return true;
 }
 static HRESULT APIENTRY submit(Dev dev, HD h, UINT n, const Buf *b) {
@@ -347,13 +397,8 @@ static HRESULT APIENTRY submit(Dev dev, HD h, UINT n, const Buf *b) {
       return E_INVALIDARG;
    UINT pitch = p->w * (p->mode == HEVC10 ? 2 : 1);
    UINT bytes = pitch * p->h * 3 / 2;
-   if (MAX2(total, bytes) > p->capacity) {
-      auto *tmp = (uint8_t *)realloc(p->staging, MAX2(total, bytes));
-      if (!tmp)
-         return E_OUTOFMEMORY;
-      p->staging = tmp;
-      p->capacity = MAX2(total, bytes);
-   }
+   if (!reserveStaging(p, total))
+      return E_OUTOFMEMORY;
    auto *mem = p->staging;
    uint8_t *q = mem;
    for (auto *desc : ordered) {
@@ -374,9 +419,10 @@ static HRESULT APIENTRY submit(Dev dev, HD h, UINT n, const Buf *b) {
    LARGE_INTEGER t0, t1, t2;
    QueryPerformanceCounter(&t0);
    UINT result = 0;
+   if (!p->frames && p->mapping.base)
+      header[3] |= pgs::request;
    bool ok = p->s != INVALID_SOCKET && io(p->s, header, sizeof header, true) &&
-             io(p->s, mem, total, true) && io(p->s, &result, 4, false) && result == bytes &&
-             io(p->s, mem, bytes, false);
+             io(p->s, mem, total, true) && receive(p, result, bytes, mem);
    QueryPerformanceCounter(&t1);
    if (ok) {
       auto *tex = p->out->tex;

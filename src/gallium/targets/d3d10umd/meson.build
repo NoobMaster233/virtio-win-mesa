@@ -11,7 +11,8 @@ libgallium_d3d10_def = custom_target(
 
 gallium_d3d10_name = get_option('gallium-d3d10-dll-name')
 gallium_d3d10_deps = [
-  dep_ws2_32, cc.find_library('iphlpapi'), idep_nir, driver_swrast, driver_virgl, winsys_yttrium_gdi,
+  dep_ws2_32, cc.find_library('iphlpapi'), cc.find_library('setupapi'),
+  idep_nir, driver_swrast, driver_virgl, winsys_yttrium_gdi,
   idep_mesautil
 ]
 gallium_d3d10_c_args = []
